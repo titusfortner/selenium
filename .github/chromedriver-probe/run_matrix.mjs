@@ -26,8 +26,9 @@ if (logs) mkdirSync(logs, { recursive: true });
 
 const cleanup = () => {
   if (process.platform !== 'linux') return;
-  for (const p of ['chromedriver', 'chrome-linux64/chrome']) {
-    try { execSync(`pkill -9 -f '${p}'`, { stdio: 'ignore' }); } catch { /* none left */ }
+  // -x for the driver: the runner's own command line contains "chromedriver-probe"
+  for (const cmd of ['pkill -9 -x chromedriver', "pkill -9 -f 'chrome-linux64/chrome'"]) {
+    try { execSync(cmd, { stdio: 'ignore' }); } catch { /* none left */ }
   }
 };
 
