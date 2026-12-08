@@ -1,0 +1,135 @@
+name: ChromeDriver crbug 425906330 probe
+
+on:
+  push:
+    branches:
+      - probe/chromedriver-425906330
+
+permissions:
+  contents: read
+
+env:
+  CFT: https://storage.googleapis.com/chrome-for-testing-public/159.0.8147.0/linux64
+  BUILDS: https://github.com/titusfortner/chromedriver-build/releases/download
+  RUNS: 10
+
+jobs:
+  probe:
+    name: probe ${{ matrix.driver }} ${{ matrix.strategy }} shard ${{ matrix.shard }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        driver: [control, cl8756131-ps2, cl8756753-ps3]
+        strategy: [normal, eager]
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: .github/chromedriver-probe
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Fetch Chrome and ChromeDriver
+        run: .github/chromedriver-probe/fetch.sh "${{ matrix.driver }}"
+      - name: Run probes
+        env:
+          DRIVER_LABEL: ${{ matrix.driver }}
+        run: >
+          node .github/chromedriver-probe/run_matrix.mjs
+          --out "results-${{ matrix.driver }}-${{ matrix.strategy }}-${{ matrix.shard }}.jsonl"
+          --logs logs --runs "$RUNS" --strategies "${{ matrix.strategy }}" --shard "${{ matrix.shard }}/2"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: results-${{ matrix.driver }}-${{ matrix.strategy }}-${{ matrix.shard }}
+          path: |
+            results-*.jsonl
+            versions-*.txt
+            logs/
+          retention-days: 14
+
+  summarize:
+    needs: probe
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          sparse-checkout: .github/chromedriver-probe
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: results-*
+          merge-multiple: true
+          path: results
+      - run: |
+          cat results/versions-*.txt | sort -u
+          node .github/chromedriver-probe/summarize.mjs results/*.jsonl | tee summary.md
+          cat summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: summary
+          path: |
+            summary.md
+            results/*.jsonl
+            results/versions-*.txt
+          retention-days: 14
+
+  ruby-specs:
+    name: ruby specs ${{ matrix.driver }} workaround ${{ matrix.workaround }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { driver: control, workaround: 'on' }
+          - { driver: control, workaround: 'off' }
+          - { driver: cl8756131-ps2, workaround: 'off' }
+          - { driver: cl8756753-ps3, workaround: 'off' }
+    steps:
+      - uses: actions/checkout@v6
+      - name: Delete preinstalled browsers and drivers
+        run: ./scripts/github-actions/delete-browsers-drivers.sh
+      - name: Free disk space
+        run: |
+          . ./scripts/github-actions/disk-status.sh
+          if [ "$AVAIL_GB" -lt 25 ]; then ./scripts/github-actions/free-disk-space.sh; fi
+      - uses: bazel-contrib/setup-bazel@0.19.0
+        with:
+          bazelisk-cache: true
+          disk-cache: false
+          external-cache: false
+          repository-cache: true
+      - name: Fetch Chrome and ChromeDriver
+        run: .github/chromedriver-probe/fetch.sh "${{ matrix.driver }}"
+      - name: Turn the workaround off (this run only, never committed)
+        if: matrix.workaround == 'off'
+        run: |
+          sed -i '/def deferred_page_load_strategy(candidate)/a\          return nil' rb/lib/selenium/webdriver/remote/deferred_page_load.rb
+          grep -n -A2 'def deferred_page_load_strategy' rb/lib/selenium/webdriver/remote/deferred_page_load.rb
+      - name: Run specs
+        continue-on-error: true
+        run: >
+          bazel test --pin_browsers=false --headless
+          --test_env=CHROME_BINARY="$CHROME" --test_env=CHROMEDRIVER_BINARY="$CHROMEDRIVER"
+          --cache_test_results=no --runs_per_test=3 --keep_going --test_timeout=1800 --test_output=errors
+          //rb/spec/integration/selenium/webdriver:network-chrome-bidi
+          //rb/spec/integration/selenium/webdriver:navigation-chrome-bidi
+          //rb/spec/integration/selenium/webdriver:timeout-chrome-bidi
+      - name: Collect test logs
+        if: always()
+        run: |
+          mkdir -p spec-logs
+          cp versions-*.txt spec-logs/ || true
+          cd bazel-testlogs/rb/spec/integration/selenium/webdriver && find . \( -name test.log -o -name test.xml \) -exec cp --parents {} "$GITHUB_WORKSPACE/spec-logs" \;
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ruby-specs-${{ matrix.driver }}-workaround-${{ matrix.workaround }}
+          path: spec-logs/
+          retention-days: 14
